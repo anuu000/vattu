@@ -106,25 +106,27 @@ export default function Vattu() {
       return;
     }
     const id = Date.now();
-    await supabase.from("people").insert({ id, name, is_bachelor: isBachelor });
+    const { error } = await supabase.from("people").insert({ id, name, is_bachelor: isBachelor });
+    if (error) { alert("Could not add person: " + error.message); return; }
     setNameInput("");
     setIsBachelor(false);
+    loadPeople();
   }
 
   async function removePerson(id) {
-    await supabase.from("expenses")
-      .select("id, split_among")
-      .then(async ({ data }) => {
-        if (!data) return;
-        for (const e of data) {
-          const updated = e.split_among.filter(pid => pid !== id);
-          if (updated.length !== e.split_among.length) {
-            await supabase.from("expenses").update({ split_among: updated }).eq("id", e.id);
-          }
+    const { data } = await supabase.from("expenses").select("id, split_among");
+    if (data) {
+      for (const e of data) {
+        const updated = e.split_among.filter(pid => pid !== id);
+        if (updated.length !== e.split_among.length) {
+          await supabase.from("expenses").update({ split_among: updated }).eq("id", e.id);
         }
-      });
+      }
+    }
     await supabase.from("expenses").delete().eq("paid_by", id);
     await supabase.from("people").delete().eq("id", id);
+    loadPeople();
+    loadExpenses();
   }
 
   // ── EXPENSES ────────────────────────
@@ -146,17 +148,24 @@ export default function Vattu() {
     if (!expPayer) { alert("Who paid?"); return; }
     if (expSplit.length === 0) { alert("Select at least one person to split with"); return; }
     const id = Date.now();
-    await supabase.from("expenses").insert({
-      id, description: expDesc.trim(), amount: amt,
-      category: expCat, paid_by: parseInt(expPayer),
-      split_among: expSplit,
+    const { error } = await supabase.from("expenses").insert({
+      id,
+      description: expDesc.trim(),
+      amount: amt,
+      category: expCat,
+      paid_by: parseInt(expPayer),
+      split_among: expSplit.map(Number),
       date: new Date().toLocaleDateString("en-US", { month: "short", day: "numeric" })
     });
+    if (error) { alert("Could not save expense: " + error.message); return; }
     setShowForm(false);
+    loadExpenses();
   }
 
   async function removeExpense(id) {
-    await supabase.from("expenses").delete().eq("id", id);
+    const { error } = await supabase.from("expenses").delete().eq("id", id);
+    if (error) { alert("Could not remove expense: " + error.message); return; }
+    loadExpenses();
   }
 
   // ── BALANCES ─────────────────────────
@@ -207,15 +216,15 @@ export default function Vattu() {
     root: { fontFamily: "'DM Sans', sans-serif", background: "#FDFAF4", minHeight: "100vh", color: "#1A1208" },
     header: { background: "#1A1208", padding: "24px 20px 18px", textAlign: "center" },
     logo: { fontFamily: "'Playfair Display', serif", fontSize: 48, fontWeight: 900, color: "#F0D48A", letterSpacing: "-1px", lineHeight: 1 },
-    tabs: { display: "flex", background: "#120D04", borderBottom: "1px solid rgba(201,168,76,0.2)", position: "sticky", top: 0, zIndex: 10 },
-    body: { maxWidth: 600, margin: "0 auto", padding: "20px 16px 60px" },
+    tabs: { display: "flex", background: "#120D04", borderBottom: "1px solid rgba(201,168,76,0.2)", position: "sticky", top: 0, zIndex: 10, paddingTop: "env(safe-area-inset-top, 0px)" },
+    body: { maxWidth: 600, margin: "0 auto", padding: "20px 16px calc(env(safe-area-inset-bottom, 0px) + 60px)" },
   };
 
   function TabBtn({ id, label }) {
     const active = tab === id;
     return (
       <button onClick={() => setTab(id)} style={{
-        flex: 1, padding: "13px 8px", background: "none", border: "none",
+        flex: 1, padding: "16px 8px", background: "none", border: "none",
         borderBottom: active ? "2.5px solid #C9A84C" : "2.5px solid transparent",
         color: active ? "#F0D48A" : "#7A6540",
         fontFamily: "'DM Sans', sans-serif", fontSize: 12,
@@ -344,7 +353,7 @@ export default function Vattu() {
 
                 <FormLabel>Amount ($)</FormLabel>
                 <input
-                  type="number" value={expAmount}
+                  type="number" inputMode="decimal" value={expAmount}
                   onChange={e => setExpAmount(e.target.value)}
                   placeholder="0.00" style={inputStyle}
                 />
@@ -371,7 +380,7 @@ export default function Vattu() {
                     const sel = expSplit.includes(p.id);
                     return (
                       <button key={p.id} onClick={() => toggleSplit(p.id)} style={{
-                        padding: "7px 14px", borderRadius: 20, border: "1px solid",
+                        padding: "10px 16px", borderRadius: 20, border: "1px solid",
                         borderColor: sel ? "#C9A84C" : "rgba(201,168,76,0.25)",
                         background: sel ? "#1A1208" : "#FDF8EE",
                         color: sel ? "#F0D48A" : "#5C4A1E",
@@ -422,7 +431,7 @@ export default function Vattu() {
                       <div style={{ fontSize: 11, color: "#C9A84C", fontWeight: 600 }}>
                         ${perHead.toFixed(2)}/ea
                       </div>
-                      <button onClick={() => removeExpense(e.id)} style={{ ...ghostBtn, marginTop: 4, fontSize: 11, padding: "3px 8px", color: "#C0392B", borderColor: "#E8C5C2" }}>
+                      <button onClick={() => removeExpense(e.id)} style={{ ...ghostBtn, marginTop: 6, fontSize: 12, padding: "8px 12px", color: "#C0392B", borderColor: "#E8C5C2" }}>
                         Remove
                       </button>
                     </div>
@@ -639,27 +648,29 @@ function tdStyle({ left, bold, muted } = {}) {
 }
 
 const inputStyle = {
-  width: "100%", padding: "10px 14px",
+  width: "100%", padding: "12px 14px",
   border: "1px solid rgba(201,168,76,0.3)", borderRadius: 8,
-  fontFamily: "'DM Sans', sans-serif", fontSize: 14,
+  fontFamily: "'DM Sans', sans-serif", fontSize: 16,
   color: "#1A1208", background: "#FDF8EE", outline: "none",
-  boxSizing: "border-box",
+  boxSizing: "border-box", WebkitAppearance: "none",
 };
 
 const goldBtn = {
   background: "#C9A84C", color: "#1A1208",
   border: "none", borderRadius: 8,
-  fontFamily: "'DM Sans', sans-serif", fontSize: 14,
-  fontWeight: 700, padding: "10px 20px",
+  fontFamily: "'DM Sans', sans-serif", fontSize: 16,
+  fontWeight: 700, padding: "12px 20px",
   cursor: "pointer", whiteSpace: "nowrap",
   transition: "background 0.15s",
+  WebkitTapHighlightColor: "transparent",
 };
 
 const ghostBtn = {
   background: "transparent",
   border: "1px solid rgba(201,168,76,0.3)",
   borderRadius: 8, color: "#9B8560",
-  fontFamily: "'DM Sans', sans-serif", fontSize: 12,
-  fontWeight: 500, padding: "6px 12px",
+  fontFamily: "'DM Sans', sans-serif", fontSize: 14,
+  fontWeight: 500, padding: "10px 14px",
   cursor: "pointer",
+  WebkitTapHighlightColor: "transparent",
 };
