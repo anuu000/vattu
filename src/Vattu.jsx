@@ -114,6 +114,8 @@ export default function Vattu() {
   }
 
   async function removePerson(id) {
+    const person = people.find(p => p.id === id);
+    if (!confirm(`Remove ${person?.name}? This will also delete their expenses.`)) return;
     const { data } = await supabase.from("expenses").select("id, split_among");
     if (data) {
       for (const e of data) {
@@ -163,6 +165,8 @@ export default function Vattu() {
   }
 
   async function removeExpense(id) {
+    const expense = expenses.find(e => e.id === id);
+    if (!confirm(`Remove "${expense?.desc}"?`)) return;
     const { error } = await supabase.from("expenses").delete().eq("id", id);
     if (error) { alert("Could not remove expense: " + error.message); return; }
     loadExpenses();
