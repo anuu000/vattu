@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
+import { supabase } from "./lib/supabase";
 
 const CATEGORIES = [
   { emoji: "🍾", label: "Drinks" },
@@ -39,8 +40,10 @@ function Avatar({ name, isBachelor, size = 36 }) {
 
 export default function Vattu() {
   const [tab, setTab] = useState("people");
+  const [tripName] = useState("Ireland Galway Trip");
   const [people, setPeople] = useState([]);
   const [expenses, setExpenses] = useState([]);
+  const [loading, setLoading] = useState(true);
   const [nameInput, setNameInput] = useState("");
   const [isBachelor, setIsBachelor] = useState(false);
 
@@ -52,11 +55,50 @@ export default function Vattu() {
   const [expPayer, setExpPayer] = useState("");
   const [expSplit, setExpSplit] = useState([]);
 
-  const bachelorId = people.find(p => p.isBachelor)?.id ?? null;
   const nonBachelors = people.filter(p => !p.isBachelor);
 
+  // ── LOAD + REALTIME ──────────────────────────
+  useEffect(() => {
+    loadAll();
+
+    const peopleSub = supabase
+      .channel("people-changes")
+      .on("postgres_changes", { event: "*", schema: "public", table: "people" }, loadPeople)
+      .subscribe();
+
+    const expensesSub = supabase
+      .channel("expenses-changes")
+      .on("postgres_changes", { event: "*", schema: "public", table: "expenses" }, loadExpenses)
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(peopleSub);
+      supabase.removeChannel(expensesSub);
+    };
+  }, []);
+
+  async function loadAll() {
+    setLoading(true);
+    await Promise.all([loadPeople(), loadExpenses()]);
+    setLoading(false);
+  }
+
+  async function loadPeople() {
+    const { data } = await supabase.from("people").select("*").order("id");
+    if (data) setPeople(data.map(p => ({ id: p.id, name: p.name, isBachelor: p.is_bachelor })));
+  }
+
+  async function loadExpenses() {
+    const { data } = await supabase.from("expenses").select("*").order("id");
+    if (data) setExpenses(data.map(e => ({
+      id: e.id, desc: e.description, amount: parseFloat(e.amount),
+      category: e.category, paidBy: e.paid_by,
+      splitAmong: e.split_among, date: e.date,
+    })));
+  }
+
   // ── PEOPLE ──────────────────────────
-  function addPerson() {
+  async function addPerson() {
     const name = nameInput.trim();
     if (!name) return;
     if (isBachelor && people.some(p => p.isBachelor)) {
@@ -64,22 +106,31 @@ export default function Vattu() {
       return;
     }
     const id = Date.now();
-    setPeople(prev => [...prev, { id, name, isBachelor }]);
+    await supabase.from("people").insert({ id, name, is_bachelor: isBachelor });
     setNameInput("");
     setIsBachelor(false);
   }
 
-  function removePerson(id) {
-    setPeople(prev => prev.filter(p => p.id !== id));
-    setExpenses(prev => prev.filter(e => e.paidBy !== id).map(e => ({
-      ...e, splitAmong: e.splitAmong.filter(pid => pid !== id)
-    })));
+  async function removePerson(id) {
+    await supabase.from("expenses")
+      .select("id, split_among")
+      .then(async ({ data }) => {
+        if (!data) return;
+        for (const e of data) {
+          const updated = e.split_among.filter(pid => pid !== id);
+          if (updated.length !== e.split_among.length) {
+            await supabase.from("expenses").update({ split_among: updated }).eq("id", e.id);
+          }
+        }
+      });
+    await supabase.from("expenses").delete().eq("paid_by", id);
+    await supabase.from("people").delete().eq("id", id);
   }
 
   // ── EXPENSES ────────────────────────
   function openForm() {
-    if (nonBachelors.length < 1) { alert("Add at least one non-bachelor person first!"); return; }
-    setExpDesc(""); setExpAmount(""); setExpCat("🍾"); setExpPayer(""); 
+    if (people.length < 1) { alert("Add at least one person first!"); return; }
+    setExpDesc(""); setExpAmount(""); setExpCat("🍾"); setExpPayer("");
     setExpSplit(nonBachelors.map(p => p.id));
     setShowForm(true);
   }
@@ -88,23 +139,24 @@ export default function Vattu() {
     setExpSplit(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
   }
 
-  function addExpense() {
+  async function addExpense() {
     if (!expDesc.trim()) { alert("Add a description"); return; }
     const amt = parseFloat(expAmount);
     if (!amt || amt <= 0) { alert("Enter a valid amount"); return; }
     if (!expPayer) { alert("Who paid?"); return; }
     if (expSplit.length === 0) { alert("Select at least one person to split with"); return; }
-    setExpenses(prev => [...prev, {
-      id: Date.now(), desc: expDesc.trim(), amount: amt,
-      category: expCat, paidBy: parseInt(expPayer),
-      splitAmong: expSplit,
+    const id = Date.now();
+    await supabase.from("expenses").insert({
+      id, description: expDesc.trim(), amount: amt,
+      category: expCat, paid_by: parseInt(expPayer),
+      split_among: expSplit,
       date: new Date().toLocaleDateString("en-US", { month: "short", day: "numeric" })
-    }]);
+    });
     setShowForm(false);
   }
 
-  function removeExpense(id) {
-    setExpenses(prev => prev.filter(e => e.id !== id));
+  async function removeExpense(id) {
+    await supabase.from("expenses").delete().eq("id", id);
   }
 
   // ── BALANCES ─────────────────────────
@@ -117,7 +169,6 @@ export default function Vattu() {
       bal[e.paidBy] = (bal[e.paidBy] || 0) + e.amount;
       e.splitAmong.forEach(pid => { bal[pid] = (bal[pid] || 0) - share; });
     });
-    if (bachelorId != null) bal[bachelorId] = 0;
     return bal;
   }
 
@@ -125,7 +176,6 @@ export default function Vattu() {
     const owes = [], owed = [];
     Object.entries(balances).forEach(([id, b]) => {
       const pid = parseInt(id);
-      if (pid === bachelorId) return;
       if (b < -0.01) owes.push({ id: pid, amount: -b });
       else if (b > 0.01) owed.push({ id: pid, amount: b });
     });
@@ -146,34 +196,18 @@ export default function Vattu() {
   const transactions = simplifyDebts(balances);
   const totalSpent = expenses.reduce((s, e) => s + e.amount, 0);
 
+  function personExpenseTotal(pid) {
+    return expenses.reduce((sum, e) => {
+      if (e.splitAmong.includes(pid)) return sum + e.amount / e.splitAmong.length;
+      return sum;
+    }, 0);
+  }
+
   const s = {
-    root: {
-      fontFamily: "'DM Sans', sans-serif",
-      background: "#FDFAF4",
-      minHeight: "100vh",
-      color: "#1A1208",
-    },
-    header: {
-      background: "#1A1208",
-      padding: "24px 20px 18px",
-      textAlign: "center",
-    },
-    logo: {
-      fontFamily: "'Playfair Display', serif",
-      fontSize: 48,
-      fontWeight: 900,
-      color: "#F0D48A",
-      letterSpacing: "-1px",
-      lineHeight: 1,
-    },
-    tabs: {
-      display: "flex",
-      background: "#120D04",
-      borderBottom: "1px solid rgba(201,168,76,0.2)",
-      position: "sticky",
-      top: 0,
-      zIndex: 10,
-    },
+    root: { fontFamily: "'DM Sans', sans-serif", background: "#FDFAF4", minHeight: "100vh", color: "#1A1208" },
+    header: { background: "#1A1208", padding: "24px 20px 18px", textAlign: "center" },
+    logo: { fontFamily: "'Playfair Display', serif", fontSize: 48, fontWeight: 900, color: "#F0D48A", letterSpacing: "-1px", lineHeight: 1 },
+    tabs: { display: "flex", background: "#120D04", borderBottom: "1px solid rgba(201,168,76,0.2)", position: "sticky", top: 0, zIndex: 10 },
     body: { maxWidth: 600, margin: "0 auto", padding: "20px 16px 60px" },
   };
 
@@ -191,6 +225,22 @@ export default function Vattu() {
     );
   }
 
+  const livePerPerson = expAmount && parseFloat(expAmount) > 0 && expSplit.length > 0
+    ? (parseFloat(expAmount) / expSplit.length).toFixed(2)
+    : null;
+
+  if (loading) {
+    return (
+      <div style={{ ...s.root, display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700;900&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet" />
+        <div style={{ textAlign: "center" }}>
+          <div style={{ fontFamily: "'Playfair Display', serif", fontSize: 40, color: "#C9A84C" }}>👑</div>
+          <div style={{ fontSize: 14, color: "#9B8560", marginTop: 8 }}>Loading…</div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div style={s.root}>
       <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700;900&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet" />
@@ -198,13 +248,16 @@ export default function Vattu() {
       {/* HEADER */}
       <div style={s.header}>
         <div style={s.logo}>👑 Vattu</div>
+        <div style={{ color: "#C9A84C", fontSize: 14, fontWeight: 500, marginTop: 6, letterSpacing: "0.04em" }}>
+          {tripName}
+        </div>
       </div>
 
       {/* TABS */}
       <div style={s.tabs}>
         <TabBtn id="people" label="People" />
         <TabBtn id="expenses" label="Expenses" />
-        <TabBtn id="balances" label="Who Pays" />
+        <TabBtn id="balances" label="Settle Up" />
       </div>
 
       <div style={s.body}>
@@ -212,9 +265,8 @@ export default function Vattu() {
         {/* ═══════ PEOPLE TAB ═══════ */}
         {tab === "people" && (
           <div>
-            <Section title="Add your crew" sub="Mark the bachelor — he never splits 👑" />
+            <Section title="Add your crew" sub="Toggle 👑 to mark the bachelor" />
 
-            {/* Input row */}
             <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
               <input
                 value={nameInput} onChange={e => setNameInput(e.target.value)}
@@ -225,7 +277,6 @@ export default function Vattu() {
               <button onClick={addPerson} style={goldBtn}>Add</button>
             </div>
 
-            {/* Bachelor toggle */}
             <label style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 20, cursor: "pointer" }}>
               <div
                 onClick={() => setIsBachelor(v => !v)}
@@ -242,11 +293,10 @@ export default function Vattu() {
                 }} />
               </div>
               <span style={{ fontSize: 13, color: "#5C4A1E" }}>
-                This person is the <strong>Bachelor 👑</strong> (never splits)
+                Mark as bachelor 👑
               </span>
             </label>
 
-            {/* People list */}
             {people.length === 0 ? (
               <Empty icon="🥂" msg="Add your squad above!" />
             ) : (
@@ -259,8 +309,8 @@ export default function Vattu() {
                     <Avatar name={p.name} isBachelor={p.isBachelor} />
                     <div style={{ flex: 1 }}>
                       <div style={{ fontSize: 15, fontWeight: 600 }}>{p.name}</div>
-                      <div style={{ fontSize: 11, color: p.isBachelor ? "#C9A84C" : "#9B8560", marginTop: 1 }}>
-                        {p.isBachelor ? "👑 Bachelor — free ride" : "Splitting equally"}
+                      <div style={{ fontSize: 11, color: "#9B8560", marginTop: 1 }}>
+                        Splitting equally
                       </div>
                     </div>
                     <button onClick={() => removePerson(p.id)} style={ghostBtn}>Remove</button>
@@ -274,8 +324,13 @@ export default function Vattu() {
         {/* ═══════ EXPENSES TAB ═══════ */}
         {tab === "expenses" && (
           <div>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
-              <Section title="Expenses" sub={`${expenses.length} expense${expenses.length !== 1 ? "s" : ""} · $${totalSpent.toFixed(2)} total`} inline />
+            <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 16 }}>
+              <div>
+                <div style={{ fontFamily: "'Playfair Display', serif", fontSize: 22, fontWeight: 700 }}>Expenses</div>
+                <div style={{ fontSize: 13, color: "#9B8560", marginTop: 2 }}>
+                  {expenses.length} expense{expenses.length !== 1 ? "s" : ""} · ${totalSpent.toFixed(2)} total
+                </div>
+              </div>
               <button onClick={openForm} style={{ ...goldBtn, padding: "8px 16px", fontSize: 13 }}>+ Add</button>
             </div>
 
@@ -288,7 +343,16 @@ export default function Vattu() {
                 <input value={expDesc} onChange={e => setExpDesc(e.target.value)} placeholder="Bar tab, dinner, hotel…" style={inputStyle} />
 
                 <FormLabel>Amount ($)</FormLabel>
-                <input type="number" value={expAmount} onChange={e => setExpAmount(e.target.value)} placeholder="0.00" style={inputStyle} />
+                <input
+                  type="number" value={expAmount}
+                  onChange={e => setExpAmount(e.target.value)}
+                  placeholder="0.00" style={inputStyle}
+                />
+                {livePerPerson && (
+                  <div style={{ fontSize: 12, color: "#C9A84C", fontWeight: 600, marginTop: 5 }}>
+                    ${livePerPerson} per person · {expSplit.length} splitting
+                  </div>
+                )}
 
                 <FormLabel>Category</FormLabel>
                 <select value={expCat} onChange={e => setExpCat(e.target.value)} style={inputStyle}>
@@ -302,11 +366,8 @@ export default function Vattu() {
                 </select>
 
                 <FormLabel>Split among</FormLabel>
-                <div style={{ fontSize: 11, color: "#C9A84C", marginBottom: 8 }}>
-                  👑 Bachelor is auto-excluded
-                </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 16 }}>
-                  {nonBachelors.map(p => {
+                  {people.map(p => {
                     const sel = expSplit.includes(p.id);
                     return (
                       <button key={p.id} onClick={() => toggleSplit(p.id)} style={{
@@ -316,17 +377,9 @@ export default function Vattu() {
                         color: sel ? "#F0D48A" : "#5C4A1E",
                         fontFamily: "'DM Sans', sans-serif", fontSize: 13,
                         fontWeight: 500, cursor: "pointer", transition: "all 0.15s"
-                      }}>{p.name}</button>
+                      }}>{p.isBachelor ? "👑 " : ""}{p.name}</button>
                     );
                   })}
-                  {bachelorId && (
-                    <div style={{
-                      padding: "7px 14px", borderRadius: 20,
-                      border: "1px solid rgba(201,168,76,0.2)",
-                      background: "#F5F0E8", color: "#B0A080",
-                      fontSize: 13, opacity: 0.5
-                    }}>👑 {people.find(p => p.id === bachelorId)?.name} (free)</div>
-                  )}
                 </div>
 
                 <div style={{ display: "flex", gap: 8 }}>
@@ -380,38 +433,76 @@ export default function Vattu() {
           </div>
         )}
 
-        {/* ═══════ BALANCES / WHO PAYS TAB ═══════ */}
+        {/* ═══════ SETTLE UP TAB ═══════ */}
         {tab === "balances" && (
           <div>
-            <Section title="Who pays who" sub="Zelle each other to settle up 💸" />
+            <Section title="Settle up" sub="Full breakdown & who pays who 💸" />
 
-            {/* Total Stats */}
-            {expenses.length > 0 && (
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 20 }}>
-                <StatCard label="Total spent" value={`$${totalSpent.toFixed(2)}`} />
-                <StatCard label="Splitting among" value={`${nonBachelors.length} people`} />
-              </div>
-            )}
-
-            {/* Bachelor free-ride notice */}
-            {bachelorId && (
-              <div style={{
-                background: "#1A1208", borderRadius: 12,
-                padding: "12px 16px", marginBottom: 16,
-                display: "flex", alignItems: "center", gap: 10
-              }}>
-                <span style={{ fontSize: 20 }}>👑</span>
-                <span style={{ fontSize: 13, color: "#F0D48A" }}>
-                  <strong>{people.find(p => p.id === bachelorId)?.name}</strong> owes $0.00 — squad covered!
-                </span>
-              </div>
-            )}
-
-            {/* Per-person balance list */}
             {people.length === 0 || expenses.length === 0 ? (
               <Empty icon="💸" msg="Add people & expenses to see who pays who" />
             ) : (
               <>
+                {/* Stats */}
+                <div style={{ marginBottom: 20 }}>
+                  <StatCard label="Total spent" value={`$${totalSpent.toFixed(2)}`} />
+                </div>
+
+                {/* ── BREAKDOWN TABLE ── */}
+                <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.1em", textTransform: "uppercase", color: "#9B8560", marginBottom: 10 }}>
+                  Expense Breakdown
+                </div>
+                <div style={{ overflowX: "auto", marginBottom: 24, borderRadius: 12, border: "1px solid rgba(201,168,76,0.2)" }}>
+                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, minWidth: 300 }}>
+                    <thead>
+                      <tr style={{ background: "#1A1208" }}>
+                        <th style={thStyle({ left: true })}>Expense</th>
+                        <th style={thStyle({})}>Total</th>
+                        {people.map(p => (
+                          <th key={p.id} style={thStyle({ bachelor: p.isBachelor })}>
+                            {p.isBachelor ? "👑 " : ""}{p.name}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {expenses.map((e, idx) => {
+                        const perHead = e.amount / e.splitAmong.length;
+                        return (
+                          <tr key={e.id} style={{ background: idx % 2 === 0 ? "#fff" : "#FDFAF4", borderTop: "1px solid rgba(201,168,76,0.1)" }}>
+                            <td style={tdStyle({ left: true })}>
+                              {e.category} {e.desc}
+                            </td>
+                            <td style={tdStyle({ bold: true })}>
+                              ${e.amount.toFixed(2)}
+                            </td>
+                            {people.map(p => {
+                              const included = e.splitAmong.includes(p.id);
+                              return (
+                                <td key={p.id} style={tdStyle({ muted: !included })}>
+                                  {included ? `$${perHead.toFixed(2)}` : "—"}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        );
+                      })}
+                      <tr style={{ background: "#FBF5E6", borderTop: "2px solid rgba(201,168,76,0.3)" }}>
+                        <td style={tdStyle({ left: true, bold: true })}>Total</td>
+                        <td style={tdStyle({ bold: true })}>${totalSpent.toFixed(2)}</td>
+                        {people.map(p => {
+                          const total = personExpenseTotal(p.id);
+                          return (
+                            <td key={p.id} style={tdStyle({ bold: true })}>
+                              {total > 0 ? `$${total.toFixed(2)}` : "—"}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* ── BALANCES ── */}
                 <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.1em", textTransform: "uppercase", color: "#9B8560", marginBottom: 10 }}>
                   Balances
                 </div>
@@ -428,58 +519,57 @@ export default function Vattu() {
                       <div style={{ flex: 1 }}>
                         <div style={{ fontSize: 14, fontWeight: 600 }}>{p.name}</div>
                         <div style={{ fontSize: 11, color: "#9B8560", marginTop: 1 }}>
-                          {p.isBachelor ? "Free ride 👑" : isSettled ? "All settled" : isOwed ? "Gets back" : "Owes"}
+                          {isSettled ? "All settled" : isOwed ? "Gets back" : "Owes"}
                         </div>
                       </div>
                       <div style={{
                         fontFamily: "'Playfair Display', serif", fontSize: 18, fontWeight: 700,
-                        color: p.isBachelor ? "#C9A84C" : isSettled ? "#9B8560" : isOwed ? "#1D7A4F" : "#C0392B"
+                        color: isSettled ? "#9B8560" : isOwed ? "#1D7A4F" : "#C0392B"
                       }}>
-                        {p.isBachelor ? "$0.00" : `$${Math.abs(bal).toFixed(2)}`}
+                        ${Math.abs(bal).toFixed(2)}
                       </div>
                     </div>
                   );
                 })}
 
-                {/* Transactions */}
+                {/* ── TRANSACTIONS ── */}
                 {transactions.length > 0 && (
                   <>
                     <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.1em", textTransform: "uppercase", color: "#9B8560", margin: "20px 0 10px" }}>
-                      Zelle these amounts
+                      Pay these amounts
                     </div>
                     {transactions.map((t, i) => {
                       const from = people.find(p => p.id === t.from);
                       const to = people.find(p => p.id === t.to);
                       return (
                         <div key={i} style={{
-                          display: "flex", alignItems: "center", gap: 10,
-                          background: "#fff", borderRadius: 12, padding: "14px 16px",
-                          marginBottom: 8, border: "1px solid rgba(201,168,76,0.2)"
+                          background: "#fff", borderRadius: 14, padding: "18px 20px",
+                          marginBottom: 10, border: "1px solid rgba(201,168,76,0.2)",
                         }}>
-                          <Avatar name={from?.name ?? "?"} size={34} />
-                          <div style={{ flex: 1 }}>
-                            <span style={{ fontSize: 14, fontWeight: 600 }}>{from?.name}</span>
-                            <span style={{ fontSize: 13, color: "#9B8560" }}> pays </span>
-                            <span style={{ fontSize: 14, fontWeight: 600 }}>{to?.name}</span>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <div style={{ textAlign: "center", minWidth: 54 }}>
+                              <Avatar name={from?.name ?? "?"} size={44} />
+                              <div style={{ fontSize: 12, fontWeight: 700, marginTop: 5, color: "#1A1208" }}>{from?.name}</div>
+                            </div>
+                            <div style={{ flex: 1, textAlign: "center" }}>
+                              <div style={{ fontSize: 10, color: "#9B8560", textTransform: "uppercase", letterSpacing: "0.1em", marginBottom: 2 }}>owes</div>
+                              <div style={{ fontFamily: "'Playfair Display', serif", fontSize: 28, fontWeight: 900, color: "#1A1208", lineHeight: 1 }}>
+                                ${t.amount.toFixed(2)}
+                              </div>
+                              <div style={{ fontSize: 18, color: "#C9A84C", marginTop: 2 }}>→</div>
+                            </div>
+                            <div style={{ textAlign: "center", minWidth: 54 }}>
+                              <Avatar name={to?.name ?? "?"} size={44} />
+                              <div style={{ fontSize: 12, fontWeight: 700, marginTop: 5, color: "#1A1208" }}>{to?.name}</div>
+                            </div>
                           </div>
-                          <div style={{
-                            fontFamily: "'Playfair Display', serif", fontSize: 17, fontWeight: 700,
-                            color: "#1A1208"
-                          }}>
-                            ${t.amount.toFixed(2)}
-                          </div>
-                          <div style={{
-                            background: "#1A1208", color: "#F0D48A",
-                            fontSize: 11, fontWeight: 700, padding: "4px 10px",
-                            borderRadius: 20, letterSpacing: "0.05em"
-                          }}>ZELLE</div>
                         </div>
                       );
                     })}
                   </>
                 )}
 
-                {transactions.length === 0 && expenses.length > 0 && (
+                {transactions.length === 0 && (
                   <div style={{ textAlign: "center", padding: "30px 20px", color: "#9B8560", fontSize: 14 }}>
                     🎊 All settled up!
                   </div>
@@ -495,10 +585,9 @@ export default function Vattu() {
 }
 
 // ── HELPERS ───────────────────────────────────
-function Section({ title, sub, inline }) {
-  if (inline) return null;
+function Section({ title, sub }) {
   return (
-    <div style={{ marginBottom: 16 }}>
+    <div style={{ marginBottom: 12 }}>
       <div style={{ fontFamily: "'Playfair Display', serif", fontSize: 22, fontWeight: 700 }}>{title}</div>
       {sub && <div style={{ fontSize: 13, color: "#9B8560", marginTop: 2 }}>{sub}</div>}
     </div>
@@ -525,6 +614,28 @@ function StatCard({ label, value }) {
       <div style={{ fontSize: 11, color: "#7A6540", textTransform: "uppercase", letterSpacing: "0.08em", marginTop: 3 }}>{label}</div>
     </div>
   );
+}
+
+function thStyle({ left, bachelor } = {}) {
+  return {
+    textAlign: left ? "left" : "right",
+    padding: "10px 12px",
+    color: bachelor ? "#C9A84C" : "#F0D48A",
+    fontWeight: 600,
+    whiteSpace: "nowrap",
+    fontSize: 12,
+  };
+}
+
+function tdStyle({ left, bold, muted } = {}) {
+  return {
+    padding: "9px 12px",
+    textAlign: left ? "left" : "right",
+    fontWeight: bold ? 700 : 400,
+    color: muted ? "#C8BB9E" : "#1A1208",
+    whiteSpace: "nowrap",
+    fontSize: 12,
+  };
 }
 
 const inputStyle = {
